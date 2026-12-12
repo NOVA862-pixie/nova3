@@ -1,0 +1,70 @@
+name: Build Nova
+on:
+  workflow_dispatch:
+  push:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Find the Nova project (unzips it if you uploaded the zip)
+        id: find
+        run: |
+          if [ -f settings.gradle.kts ]; then
+            DIR=.
+          else
+            for z in *.zip; do if [ -f "$z" ]; then unzip -q -o "$z" -d _nova; fi; done
+            if [ -f nova-source.txt ]; then base64 -d nova-source.txt > _n.zip && unzip -q -o _n.zip -d _nova; fi
+            DIR=$(dirname "$(find _nova -name settings.gradle.kts | head -1)")
+          fi
+          echo "Project folder: $DIR"
+          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.14.3
+
+      - name: Accept Android SDK licenses
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+
+      - name: Unit tests (informational, never blocks the app)
+        continue-on-error: true
+        working-directory: ${{ steps.find.outputs.dir }}
+        run: gradle --no-daemon :core:test
+
+      - name: Build the Nova APK
+        working-directory: ${{ steps.find.outputs.dir }}
+        run: gradle --no-daemon :app:assembleCloudDebug
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Nova-APK
+          path: "${{ steps.find.outputs.dir }}/app/build/outputs/apk/cloud/debug/*.apk"
+
+      # The same app with a language model inside it, so Nova thinks on the tablet itself with no internet.
+      # The model is Qwen3 1.7B (Apache 2.0 licence, free to use). If this part fails, the plain Nova above is still good.
+      - name: Build Nova with the AI inside
+        id: brain
+        continue-on-error: true
+        working-directory: ${{ steps.find.outputs.dir }}
+        run: |
+          mkdir -p app/src/llmAssets
+          curl -L --fail --retry 4 -o app/src/llmAssets/model.litertlm \
+            https://huggingface.co/litert-community/Qwen3-1.7B/resolve/main/Qwen3-1.7B_dynamic_wi4b32_afp32.litertlm
+          ls -la app/src/llmAssets
+          gradle --no-daemon :app:assembleOfflineDebug -Phermo.llm=true
+          mkdir -p brain-out
+          cp app/build/outputs/apk/offline/debug/*.apk brain-out/Nova-with-AI.apk
+
+      - uses: actions/upload-artifact@v4
+        if: steps.brain.outcome == 'success'
+        with:
+          name: Nova-APK-with-AI
+          path: "${{ steps.find.outputs.dir }}/brain-out/*.apk"
+          compression-level: 0
